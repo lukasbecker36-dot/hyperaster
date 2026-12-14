@@ -164,3 +164,39 @@ def test_tiny_aster_fill_is_taken_back_and_reoffered_later(sandbox, monkeypatch)
     assert len(offers) == 1                                               # not yet
     asyncio.run(bot.stalegap.scan(NIGHT + 700))
     assert len(offers) == 2                                               # offered again
+
+
+def test_exit_waits_for_the_gap_then_hard_stop(sandbox, monkeypatch):
+    tmp, _ = sandbox
+    bot, c, sent, offers = setup(tmp)
+    monkeypatch.setattr(sg, "tg_buttons", lambda text, b: None)
+    asyncio.run(bot.stalegap.scan(NIGHT))
+    monkeypatch.setattr(sg.time, "time", lambda: NIGHT + 60)
+    asyncio.run(bot.stalegap.request("y500", "QCOM-20261214-s"))
+    bot.divcap.aster_income = lambda *a: asyncio.sleep(0, {})
+    bot.divcap.hl_funding = lambda *a: asyncio.sleep(0, 0.0)
+    opens = sg.next_open(NIGHT)
+    asyncio.run(bot.stalegap.tick(opens - 60))                            # before the open: holds
+    assert bot.st["stalegap"]["open"]
+    asyncio.run(bot.stalegap.tick(opens + 120))                           # open, Aster still 2.7% up: holds
+    asyncio.run(bot.stalegap.tick(opens + 901))                           # planned close, still wide: holds, says so
+    assert bot.st["stalegap"]["open"] and any("still" in m for m in sent)
+    c.aster_mid = 97.35                                                    # Aster caught down
+    asyncio.run(bot.stalegap.tick(opens + 1200))
+    assert bot.st["stalegap"]["open"] == {} and "gap closed" in bot.st["stalegap"]["done"][0]["why"]
+
+
+def test_hard_stop_closes_even_if_still_wide(sandbox, monkeypatch):
+    tmp, _ = sandbox
+    bot, c, sent, offers = setup(tmp)
+    monkeypatch.setattr(sg, "tg_buttons", lambda text, b: None)
+    asyncio.run(bot.stalegap.scan(NIGHT))
+    monkeypatch.setattr(sg.time, "time", lambda: NIGHT + 60)
+    asyncio.run(bot.stalegap.request("y500", "QCOM-20261214-s"))
+    bot.divcap.aster_income = lambda *a: asyncio.sleep(0, {})
+    bot.divcap.hl_funding = lambda *a: asyncio.sleep(0, 0.0)
+    t = bot.st["stalegap"]["open"]["QCOM-20261214-s"]
+    opened, hard = bot.stalegap.deadlines(t)
+    assert utc(hard) == "2026-12-14 15:30"
+    asyncio.run(bot.stalegap.tick(hard + 1))
+    assert bot.st["stalegap"]["open"] == {} and "hard stop" in bot.st["stalegap"]["done"][0]["why"]

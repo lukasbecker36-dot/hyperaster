@@ -46,7 +46,13 @@ DEPTH_BAND, DEPTH_SHARE = 0.005, 0.5    # a size needs 2x itself in Aster's book
 LEV = 2
 SCAN_S = 120
 OFFER_UNTIL_OPEN = timedelta(minutes=15)  # no new offers or entries in the last 15 min before the open
-CLOSE_AFTER_OPEN = timedelta(minutes=15)
+CLOSE_AFTER_OPEN = timedelta(minutes=15)   # the planned close; owner, 14 Dec: from the open on, close as soon as
+                                           # the gap is under CLOSED_GAP; still wide at the planned close: keep
+                                           # checking up to HARD_AFTER_OPEN, and never past LAST_ET (Aster's special
+                                           # dividend funding is at 20:00 ET)
+CLOSED_GAP = 0.003
+HARD_AFTER_OPEN = timedelta(minutes=60)
+LAST_ET = (19, 30)
 IOC_BPS = 30
 MARGIN_BUFFER = 1.3
 ASTER_REACH = 0.005          # the Aster IOC may sweep this far past the top (never below KEEP * MIN_GAP of gap):
@@ -144,11 +150,43 @@ class StaleGap:
         return self.sf_names() | self.names() | (dc.names() if dc else set())
 
     # -- the loop
+    def deadlines(self, t: dict) -> tuple[float, float]:
+        """(the US open this trade waits for, the hard close)."""
+        opened = t["close_at"] - CLOSE_AFTER_OPEN.total_seconds()
+        d = datetime.fromtimestamp(opened, ET)
+        last = d.replace(hour=LAST_ET[0], minute=LAST_ET[1], second=0, microsecond=0).timestamp()
+        return opened, min(opened + HARD_AFTER_OPEN.total_seconds(), last)
+
+    async def left(self, t: dict) -> float | None:
+        """The gap still open, priced at what closing would cost now (None if a book can't be read)."""
+        books = await self.bot.divcap.books(t["name"])
+        if not books:
+            return None
+        (ab, aa), (hb, ha) = books
+        if t["dir"] == "short_aster":                         # close = buy Aster at its ask, sell HL at its bid
+            return aa / hb - 1
+        return ha / ab - 1                                    # close = sell Aster at its bid, buy HL at its ask
+
     async def tick(self, now: float | None = None):
         now = now or time.time()
         for eid, t in list(self.st["open"].items()):
-            if now >= t["close_at"]:
-                await self.close(eid, "after the US open")
+            if t.get("closing"):                              # an incomplete close: keep trying
+                await self.close(eid, t["closing"])
+                continue
+            opened, hard = self.deadlines(t)
+            if now >= hard:
+                await self.close(eid, "hard stop after the US open")
+            elif now >= opened:
+                g = await self.left(t)
+                if g is not None and g < CLOSED_GAP:
+                    await self.close(eid, f"gap closed ({g:+.2%} left)")
+                elif now >= t["close_at"] and not t.get("told_wide"):
+                    t["told_wide"] = True
+                    self.bot.save()
+                    self.tg(f"stale gap {t['name']}: still {g:+.2%} apart at the planned close; holding until it's "
+                            f"under {CLOSED_GAP:.1%} or {fmt(hard)} at the latest" if g is not None else
+                            f"stale gap {t['name']}: couldn't read the books at the planned close; trying until "
+                            f"{fmt(hard)}")
         if market_shut(now) and now - self.last_scan >= SCAN_S:
             self.last_scan = now
             await self.scan(now)
@@ -404,7 +442,7 @@ class StaleGap:
         if a_done < a_left * 0.98 or h_done < h_left * 0.98:
             sa, sh = (1 if t["aster_qty"] > 0 else -1), (1 if t["hl_qty"] > 0 else -1)
             t["aster_qty"], t["hl_qty"] = sa * (a_left - a_done), sh * (h_left - h_done)
-            t["close_at"] = time.time()                       # keep trying every pass
+            t["closing"] = why                                # keep trying every pass
             self.bot.save()
             self.tg(f"⚠️ stale gap {name}: close incomplete (Aster {a_done:g}/{a_left:g}, HL {h_done:g}/{h_left:g}), "
                     f"retrying every pass")
