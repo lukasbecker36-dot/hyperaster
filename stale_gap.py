@@ -13,6 +13,8 @@ FLOW (inside stock_carry.py's loop, like div_capture.py)
     their oracle get both books read. Gap = Aster bid / HL ask - 1 (short Aster, long HL) when HL is below its
     oracle, or HL bid / Aster ask - 1 (long Aster, short HL) when above. At >= MIN_GAP, with enough Aster depth:
     one Telegram offer with a Yes button per size and a No.
+  - A short-Aster gap on a name with an ex-date window open or starting within DIV_AHEAD_DAYS has the expected
+    dividend taken off (HL prices the ex-date drop in; it doesn't close at the next open).
   - Aster funding (every 8h) that our Aster leg would PAY before the close is taken off the gap, at its
     predicted rate (owner, 14 Dec: EWT paid -0.27% at 08:00 UTC on 14 Dec); a payment our way isn't counted.
   - Yes: the gap is re-checked (>= KEEP of MIN_GAP), both venues' free margin is checked, then Aster IOC first
@@ -106,6 +108,29 @@ def dividend_in_the_way(name: str, now: float, close_at: float, cal: dict) -> bo
             if any(date.fromisoformat(e["from"]) <= nxt <= date.fromisoformat(e["to"]) for e in ents):
                 return True
         d += timedelta(days=1)
+
+
+DIV_AHEAD_DAYS = 4           # an ex-date window starting within this many days counts as priced in on HL
+
+
+def div_ahead(name: str, now: float, cal: dict) -> tuple[float, str]:
+    """Owner, 14 Dec: (expected dividend as a fraction, its window) if `name` has an ex-date window that is open or
+    starts within DIV_AHEAD_DAYS. HL pays no dividend, so its book trades under its oracle by about the dividend
+    before the ex-date; that part of the gap only closes at the ex-date open, after Aster has charged shorts the
+    dividend. 14 Dec: EWT/EWY were offered as stale gaps; at the US open the stocks were flat and HL stayed
+    ~4.4% under them (EWT est. $2.82, ~3.4%, ex ~15-16 Dec)."""
+    today = datetime.fromtimestamp(now, ET).date()
+    best, where = 0.0, ""
+    for e in cal.get("names", {}).get(name, []):
+        try:
+            a, b = date.fromisoformat(e["from"]), date.fromisoformat(e["to"])
+        except (KeyError, ValueError):
+            continue
+        if b >= today and a <= today + timedelta(days=DIV_AHEAD_DAYS):
+            pct = float(e.get("pct") or 0) / 100
+            if pct > best:
+                best, where = pct, f"{e['from']}..{e['to']}"
+    return best, where
 
 
 def settlements(next_s: float, now: float, end: float, every_h: int = ASTER_FUND_H) -> list[float]:
@@ -309,6 +334,10 @@ class StaleGap:
             if g < MIN_GAP:
                 continue
             cut, fline = await self.funding_cut(name, direction == "short_aster", now, close_at)
+            div, dwin = div_ahead(name, now, cal) if direction == "short_aster" else (0.0, "")
+            if div:
+                cut -= div
+                fline += f"\nExpected dividend ~{div:.1%} (ex-date window {dwin}) taken off: HL prices it in"
             if g + cut < MIN_GAP:
                 continue
             depth = await self.aster_depth(name, "bids" if direction == "short_aster" else "asks")
@@ -317,7 +346,8 @@ class StaleGap:
                 continue
             fund_h = -x["funding"] if direction == "short_aster" else x["funding"]   # what our HL leg earns per hour
             hours = max(0.0, (opens - now) / 3600)
-            self.st["offers"][eid] = {"name": name, "dir": direction, "gap": g, "funding_cut": cut, "sent": now,
+            self.st["offers"][eid] = {"name": name, "dir": direction, "gap": g, "funding_cut": cut, "div": div,
+                                      "sent": now,
                                       "until": opens - OFFER_UNTIL_OPEN.total_seconds(), "close_at": close_at,
                                       "sizes": sizes, "status": "offered"}
             self.bot.save()
@@ -325,7 +355,8 @@ class StaleGap:
                     else "Long Aster @ %.6g / short HL @ %.6g" % (aa, hb))
             tg_buttons(
                 f"⏱ {name}: US market shut, HL {x['dev']:+.2%} vs its oracle ({x['oracle']:.6g}); Aster still on the "
-                f"old price.\n{legs}: gap {g:+.2%}, after Aster funding and fees ~{g + cut - FEES:+.2%}\n"
+                f"old price.\n{legs}: gap {g:+.2%}, after Aster funding{', dividend' if div else ''} and fees "
+                f"~{g + cut - FEES:+.2%}\n"
                 f"{fline}\n"
                 f"HL funding to our leg {fund_h:+.3%}/h (~{fund_h * hours:+.2%} until the open, if it holds)\n"
                 f"Aster depth within 0.5%: ${depth:,.0f}. Closes {fmt(close_at)}, 15 min after the US open. "
@@ -386,10 +417,12 @@ class StaleGap:
         (ab, aa), (hb, ha) = books
         g = gaps(ab, aa, hb, ha)[0 if short_aster else 1]
         cut, fline = await self.funding_cut(name, short_aster, time.time(), o["close_at"])
+        if short_aster:
+            cut -= div_ahead(name, time.time(), self.load_exdiv())[0]
         if g + cut < KEEP * MIN_GAP:
             o["status"] = "gap gone"
             self.bot.save()
-            self.tg(f"stale gap {eid}: gap now {g:+.2%}" + (f" ({cut:+.2%} of it to Aster funding)" if cut else "")
+            self.tg(f"stale gap {eid}: gap now {g:+.2%}" + (f" ({cut:+.2%} of it to Aster funding / dividend)" if cut else "")
                     + ", not traded")
             return
         if self.bot.st["pos"].get(name, {}).get("qty") or name in self.busy():

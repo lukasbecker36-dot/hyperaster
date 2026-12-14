@@ -259,3 +259,24 @@ def test_aster_funding_paid_before_the_close_comes_off_the_gap(sandbox, monkeypa
     bot.stalegap.aster_funding = favour
     cut, line = asyncio.run(bot.stalegap.funding_cut("QCOM", True, early, close))
     assert cut == 0.0 and "+0.40%" in line
+
+
+def test_expected_dividend_comes_off_a_short_aster_gap(sandbox, monkeypatch):
+    cal = {"names": {"EWT": [{"from": "2026-12-15", "to": "2026-12-16", "pct": 3.4}]}}
+    assert sg.div_ahead("EWT", NIGHT, cal) == (0.034, "2026-12-15..2026-12-16")
+    later = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc).timestamp()
+    assert sg.div_ahead("EWT", later, cal)[0] == 0                            # window over
+    far = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc).timestamp()
+    assert sg.div_ahead("EWT", far, cal)[0] == 0                              # more than 4 days ahead
+    assert sg.div_ahead("QCOM", NIGHT, cal)[0] == 0
+    tmp, _ = sandbox
+    offers = []
+    monkeypatch.setattr(sg, "tg_buttons", lambda text, b: offers.append(text))
+    for pct, n in ((2.0, 0), (0.5, 1)):                                       # gap ~2.7%: 0.7% left vs 2.2%
+        bot, c, *_ = setup(tmp)
+        (tmp / "exdiv.json").write_text(json.dumps({"valid_until": "2099-01-01", "names": {
+            "QCOM": [{"from": "2026-12-15", "to": "2026-12-17", "pct": pct}]}}))
+        bot.stalegap.load_exdiv = lambda: json.loads((tmp / "exdiv.json").read_text())
+        asyncio.run(bot.stalegap.scan(NIGHT))
+        assert len(offers) == n
+    assert "Expected dividend ~0.5%" in offers[0]
