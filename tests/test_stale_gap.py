@@ -226,3 +226,36 @@ def test_early_revert_closes_only_after_holding_two_minutes(sandbox, monkeypatch
     assert eid in bot.st["stalegap"]["open"]
     asyncio.run(bot.stalegap.tick(t0 + 241))                              # 2 min under 0.3%: closes
     assert bot.st["stalegap"]["open"] == {} and "closed early" in bot.st["stalegap"]["done"][0]["why"]
+
+
+def test_aster_funding_paid_before_the_close_comes_off_the_gap(sandbox, monkeypatch):
+    early = datetime(2026, 12, 14, 7, 0, tzinfo=timezone.utc).timestamp()     # 08:00 UTC settles before the close
+    at8 = datetime(2026, 12, 14, 8, 0, tzinfo=timezone.utc).timestamp()
+    close = sg.next_open(early) + 900
+    assert sg.settlements(at8, early, close) == [at8]                           # 16:00 is after the close
+    assert sg.settlements(at8 - 3 * 3600 * 8, early, close) == [at8]
+    tmp, _ = sandbox
+    offers = []
+    monkeypatch.setattr(sg, "tg_buttons", lambda text, b: offers.append(text))
+    bot, c, *_ = setup(tmp)                                                     # gap ~2.7%
+
+    async def heavy(name):
+        return -0.013, at8                                                      # shorts pay 1.3% at 08:00
+    bot.stalegap.aster_funding = heavy
+    asyncio.run(bot.stalegap.scan(early))
+    assert offers == []                                                         # 2.7% - 1.3% < 1.5%
+
+    async def mild(name):
+        return -0.003, at8
+    bot, c, *_ = setup(tmp)
+    bot.stalegap.aster_funding = mild
+    asyncio.run(bot.stalegap.scan(early))
+    assert len(offers) == 1 and "08:00 UTC -> -0.30% to our Aster leg" in offers[0]
+    assert bot.st["stalegap"]["offers"]["QCOM-20261214-s"]["funding_cut"] == -0.003
+
+    async def favour(name):
+        return 0.004, at8                                                       # paid to shorts: not counted
+    bot, c, *_ = setup(tmp)
+    bot.stalegap.aster_funding = favour
+    cut, line = asyncio.run(bot.stalegap.funding_cut("QCOM", True, early, close))
+    assert cut == 0.0 and "+0.40%" in line
