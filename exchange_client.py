@@ -1382,7 +1382,7 @@ class ExchangeClient:
         }
 
     async def _aster_income_sum(self, symbol: str, start_ms: int, end_ms: int) -> dict:
-        """Signed GET /fapi/v1/income for one symbol → {"funding": sum
+        """Signed GET /fapi/v3/income for one symbol → {"funding": sum
         FUNDING_FEE, "commission": sum COMMISSION} (both signed as account
         deltas: funding +received/-paid, commission negative = cost)."""
         aster_sym = aster_symbol_for(symbol)

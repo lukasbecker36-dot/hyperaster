@@ -332,7 +332,7 @@ class DivCapture:
         sym = aster_symbol_for(name)
         signed = c._sign_aster({"symbol": sym, "startTime": start_ms, "endTime": end_ms, "limit": 1000})
         try:
-            async with c.session.get("https://fapi.asterdex.com/fapi/v1/income", params=signed, timeout=c.timeout) as r:
+            async with c.session.get("https://fapi.asterdex.com/fapi/v3/income", params=signed, timeout=c.timeout) as r:
                 data = await r.json(content_type=None)
         except Exception as e:
             log.warning(f"aster income: {e}")
