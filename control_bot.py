@@ -1913,6 +1913,55 @@ def _sc_status() -> str:
     return "\n".join(lines)
 
 
+SG_EXCL_CACHE = BASE_DIR / "data" / "stalegap_excl.json"
+
+
+def _stalegap_excl(addr: str) -> tuple[dict, set]:
+    """Owner, 14 Dec: the stale-gap module trades the same HL account and the same coins (EWT/EWY), so its HL fills
+    and funding landed in stock carry's P&L. Returns ({coin base: {closed, fee, usdc}} to take back out, coins it
+    holds now). Each trade's window is opened-1min .. closed+1min; finished trades are cached by id."""
+    try:
+        sg = (json.loads(SC_STATE.read_text()).get("stalegap") or {})
+    except Exception:
+        return {}, set()
+    try:
+        cache = json.loads(SG_EXCL_CACHE.read_text())
+    except Exception:
+        cache = {}
+    out, now_ms = {}, int(time.time() * 1000)
+    trades = [(k, t, False) for k, t in (sg.get("open") or {}).items()]
+    trades += [(f"{d.get('name')}|{d.get('opened')}", d, True) for d in sg.get("done") or []]
+    for key, t, done in trades:
+        name = t.get("name")
+        if not name or not t.get("opened"):
+            continue
+        if done and key in cache:
+            x = cache[key]
+        else:
+            t0 = int(float(t["opened"]) * 1000) - 60_000
+            t1 = int(float(t["closed"]) * 1000) + 60_000 if done and t.get("closed") else now_ms
+            x = {"closed": 0.0, "fee": 0.0, "usdc": 0.0}
+            for r in _hl_info({"type": "userFillsByTime", "user": addr, "startTime": t0, "endTime": t1}) or []:
+                if r.get("coin", "").split(":")[-1] == name:
+                    x["closed"] += float(r.get("closedPnl") or 0)
+                    x["fee"] += float(r.get("fee") or 0)
+            for r in _hl_info({"type": "userFunding", "user": addr, "startTime": t0, "endTime": t1,
+                               "dex": "xyz"}) or []:
+                d = r.get("delta", {})
+                if d.get("coin", "").split(":")[-1] == name:
+                    x["usdc"] += float(d.get("usdc") or 0)
+            if done:
+                cache[key] = x
+        o = out.setdefault(name, {"closed": 0.0, "fee": 0.0, "usdc": 0.0})
+        for k in o:
+            o[k] += x[k]
+    try:
+        SG_EXCL_CACHE.write_text(json.dumps(cache))
+    except OSError:
+        pass
+    return out, {t.get("name") for t in (sg.get("open") or {}).values()}
+
+
 def _sc_pnl() -> str:
     from datetime import datetime
     from stock_carry import read_trades
@@ -1933,16 +1982,23 @@ def _sc_pnl() -> str:
         except Exception as e:
             return f"couldn't read Hyperliquid: {e}"
         base = lambda coin: coin.split(":")[-1]
-        closed = sum(s["closed"] for c, s in fills.items() if base(c) in names)
-        fees = sum(s["fee"] for c, s in fills.items() if base(c) in names)
-        fnd = sum(s["usdc"] for c, s in fund.items() if base(c) in names)
+        try:
+            excl, sg_open = _stalegap_excl(addr)
+        except Exception as e:
+            return f"couldn't read the stale-gap trades to leave them out: {e}"
+        ex = lambda k: sum(v[k] for n, v in excl.items() if n in names)
+        closed = sum(s["closed"] for c, s in fills.items() if base(c) in names) - ex("closed")
+        fees = sum(s["fee"] for c, s in fills.items() if base(c) in names) - ex("fee")
+        fnd = sum(s["usdc"] for c, s in fund.items() if base(c) in names) - ex("usdc")
         unreal = sum(float(ap["position"].get("unrealizedPnl") or 0) for ap in state.get("assetPositions", [])
-                     if base(ap.get("position", {}).get("coin", "")) in names)
+                     if base(ap.get("position", {}).get("coin", "")) in names - sg_open)
         ms = state.get("marginSummary", {})
         lines += [f"\nLIVE since {first[5:16].replace('T', ' ')} UTC",
                   f"Closed ${closed - fees + fnd:+.2f} (trades {closed:+.2f}, fees -{fees:.2f}, funding {fnd:+.2f})",
                   f"Open   ${unreal:+.2f} unrealised",
                   f"LIFETIME ${closed - fees + fnd + unreal:+.2f}"]
+        if any(n in names for n in excl):
+            lines.append("(stale-gap trades in " + ", ".join(sorted(n for n in excl if n in names)) + " left out)")
         if ms:
             lines.append(f"HL xyz: account ${float(ms.get('accountValue', 0)):,.2f}, margin used "
                          f"${float(ms.get('totalMarginUsed', 0)):,.2f}")
