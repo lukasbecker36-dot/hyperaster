@@ -2195,6 +2195,19 @@ def handle_callback(cq: dict):
         print(f"IGNORED callback from unauthorized chat {chat_id}: {data!r}", flush=True)
         return
     parts = data.split(":", 2)
+    if len(parts) == 3 and parts[0] == "sg" and (parts[1] in ("no", "close") or
+                                                 (parts[1][:1] == "y" and parts[1][1:].isdigit())):
+        op, eid = parts[1], parts[2]
+        _sc_request("stalegap", op=op, id=eid)
+        try:                                  # take the buttons off so it can't be tapped twice
+            _api("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": msg.get("message_id"),
+                                            "reply_markup": json.dumps({"inline_keyboard": []})}, timeout=10)
+        except Exception:
+            pass
+        send(chat_id, f"📩 {eid}: skipped" if op == "no" else f"📩 {eid}: closing both legs…" if op == "close"
+             else f"📩 {eid}: putting it on, ${op[1:]} a side (Aster leg first, then HL)…")
+        print(f"callback from {chat_id}: {data}", flush=True)
+        return
     if len(parts) == 3 and parts[0] == "dc" and parts[1] in ("yes", "no", "close"):
         op, eid = parts[1], parts[2]
         _sc_request("divcap", op=op, id=eid)

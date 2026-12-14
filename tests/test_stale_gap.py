@@ -1,0 +1,141 @@
+"""Offline tests for stale_gap.py (inside stock_carry), fake venues only."""
+import asyncio
+import json
+from datetime import datetime, timezone
+
+import pytest
+
+import stale_gap as sg
+import stock_carry as sc
+from test_div_capture import Venues
+from test_stock_carry import make_bot, sandbox  # noqa: F401  (fixture)
+
+# Mon 14 Dec 2026 09:10 UTC = 04:10 ET, US shut; next open 14:30 UTC
+NIGHT = datetime(2026, 12, 14, 9, 10, tzinfo=timezone.utc).timestamp()
+
+
+def utc(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
+def test_session_clock():
+    assert sg.market_shut(NIGHT)
+    assert not sg.market_shut(datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc).timestamp())
+    assert utc(sg.next_open(NIGHT)) == "2026-12-14 14:30"
+    sat = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc).timestamp()
+    assert sg.market_shut(sat) and utc(sg.next_open(sat)) == "2026-12-14 14:30"
+
+
+def test_dividend_funding_in_the_way():
+    cal = {"names": {"EWY": [{"from": "2026-12-15", "to": "2026-12-16", "pct": 1.5}]}}
+    close = sg.next_open(NIGHT) + 900
+    assert not sg.dividend_in_the_way("EWY", NIGHT, close, cal)          # closes before tonight's 20:00 ET
+    eve = datetime(2026, 12, 14, 22, 0, tzinfo=timezone.utc).timestamp()  # 17:00 ET Mon: 20:00 ET comes first
+    assert sg.dividend_in_the_way("EWY", eve, sg.next_open(eve) + 900, cal)
+    late = datetime(2026, 12, 15, 2, 0, tzinfo=timezone.utc).timestamp()  # 21:00 ET: already past
+    assert not sg.dividend_in_the_way("EWY", late, sg.next_open(late) + 900, cal)
+    assert not sg.dividend_in_the_way("QCOM", eve, sg.next_open(eve) + 900, cal)
+
+
+def setup(tmp, hl_mid=97.3, aster_mid=100.0, oracle=100.0, funding=-0.0016, free=(700.0, 450.0)):
+    (tmp / "exdiv.json").write_text(json.dumps({"valid_until": "2099-01-01", "names": {}}))
+    c = Venues(hl_mid, aster_mid)
+    c.api_keys = {"hl_account_address": "0x1"}
+
+    async def bal(asset="USDT"):
+        return {"available": free[0]}
+    c.get_aster_balance = bal
+    bot = make_bot(c, {})
+    sent, offers = [], []
+    bot.stalegap.tg = sent.append
+
+    async def info(body, pace=False):
+        if body["type"] == "metaAndAssetCtxs":
+            return [{"universe": [{"name": "xyz:QCOM"}]},
+                    [{"markPx": str(c.mids["QCOM"]), "oraclePx": str(oracle), "funding": str(funding)}]]
+        if body["type"] == "spotClearinghouseState":
+            return {"balances": [{"coin": "USDC", "total": str(free[1] + 300), "hold": "300"}]}
+        raise AssertionError(body)
+    bot.info = info
+
+    async def depth(name, side):
+        return 7333.0
+    bot.stalegap.aster_depth = depth
+    return bot, c, sent, offers
+
+
+def test_offer_with_size_buttons_once(sandbox, monkeypatch):
+    tmp, _ = sandbox
+    bot, c, sent, offers = setup(tmp)
+    monkeypatch.setattr(sg, "tg_buttons", lambda text, b: offers.append((text, b)))
+    asyncio.run(bot.stalegap.scan(NIGHT))
+    asyncio.run(bot.stalegap.scan(NIGHT + 300))
+    assert len(offers) == 1 and "QCOM" in offers[0][0] and "Short Aster" in offers[0][0]
+    assert [d for _, d in offers[0][1][0]] == ["sg:y250:QCOM-20261214-s", "sg:y500:QCOM-20261214-s",
+                                               "sg:y750:QCOM-20261214-s", "sg:no:QCOM-20261214-s"]
+
+
+def test_no_offer_when_small_gap_or_hl_on_its_oracle_or_too_close_to_the_open(sandbox, monkeypatch):
+    tmp, _ = sandbox
+    offers = []
+    monkeypatch.setattr(sg, "tg_buttons", lambda text, b: offers.append(text))
+    bot, c, *_ = setup(tmp, hl_mid=99.0, oracle=99.0)                     # HL on its oracle: not stale
+    asyncio.run(bot.stalegap.scan(NIGHT))
+    bot, c, *_ = setup(tmp, hl_mid=99.0, oracle=100.0, aster_mid=99.8)    # HL -1% but the gap is 0.8%
+    asyncio.run(bot.stalegap.scan(NIGHT))
+    bot, c, *_ = setup(tmp)
+    asyncio.run(bot.stalegap.scan(datetime(2026, 12, 14, 14, 20, tzinfo=timezone.utc).timestamp()))
+    assert offers == []
+
+
+def test_yes_opens_short_aster_long_hl_and_carry_nets_it(sandbox, monkeypatch):
+    tmp, _ = sandbox
+    bot, c, sent, offers = setup(tmp)
+    monkeypatch.setattr(sg, "tg_buttons", lambda text, b: None)
+    asyncio.run(bot.stalegap.scan(NIGHT))
+    monkeypatch.setattr(sg.time, "time", lambda: NIGHT + 60)
+    asyncio.run(bot.stalegap.request("y500", "QCOM-20261214-s"))
+    t = bot.st["stalegap"]["open"]["QCOM-20261214-s"]
+    assert c.aster_pos == pytest.approx(-5.0) and c.venue["QCOM"] == pytest.approx(5.0)
+    assert t["aster_qty"] == pytest.approx(-5.0) and t["hl_qty"] == pytest.approx(5.0)
+    assert "QCOM" in bot.stalegap.names() and any("OPEN" in m for m in sent)
+
+    async def ch():
+        return {"assetPositions": [{"position": {"coin": "xyz:QCOM", "szi": "5.0"}}]}
+    bot.info = lambda body, pace=False: ch()
+    assert asyncio.run(sc.StockCarry.venue_positions(bot)) == {"QCOM": 0.0}   # not stock carry's
+
+
+def test_not_enough_margin_or_unoffered_size_trades_nothing(sandbox, monkeypatch):
+    tmp, _ = sandbox
+    bot, c, sent, offers = setup(tmp, free=(700.0, 100.0))
+    monkeypatch.setattr(sg, "tg_buttons", lambda text, b: None)
+    asyncio.run(bot.stalegap.scan(NIGHT))
+    monkeypatch.setattr(sg.time, "time", lambda: NIGHT + 60)
+    asyncio.run(bot.stalegap.request("y1000", "QCOM-20261214-s"))
+    asyncio.run(bot.stalegap.request("y500", "QCOM-20261214-s"))
+    assert c.aster_orders == [] and any("wasn't offered" in m for m in sent) and any("needs ~" in m for m in sent)
+
+
+def test_closes_after_the_open_with_both_legs(sandbox, monkeypatch):
+    tmp, _ = sandbox
+    bot, c, sent, offers = setup(tmp)
+    monkeypatch.setattr(sg, "tg_buttons", lambda text, b: None)
+    asyncio.run(bot.stalegap.scan(NIGHT))
+    monkeypatch.setattr(sg.time, "time", lambda: NIGHT + 60)
+    asyncio.run(bot.stalegap.request("y500", "QCOM-20261214-s"))
+    c.aster_mid = 97.4                                                     # Aster caught down at the open
+
+    async def income(name, a, b):
+        return {"FUNDING_FEE": 0.0, "COMMISSION": -0.1}
+
+    async def fund(name, a, b):
+        return 4.0
+    bot.divcap.aster_income, bot.divcap.hl_funding = income, fund
+    after = sg.next_open(NIGHT) + 901
+    monkeypatch.setattr(sg.time, "time", lambda: after)
+    asyncio.run(bot.stalegap.tick(after))
+    assert bot.st["stalegap"]["open"] == {} and c.aster_pos == pytest.approx(0.0) and c.venue["QCOM"] == pytest.approx(0.0)
+    done = bot.st["stalegap"]["done"][0]
+    assert done["aster_price"] == pytest.approx(5 * (99.99 - 97.4 * 1.0001), rel=1e-3) and done["net"] > 10
+    assert any("closed" in m for m in sent)

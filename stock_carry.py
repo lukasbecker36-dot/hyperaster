@@ -78,6 +78,7 @@ except Exception:
 
 from session_flip import apply_fill, arb_holds, replay_trades
 from div_capture import DivCapture
+from stale_gap import StaleGap
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA = BASE_DIR / "data"
@@ -355,6 +356,7 @@ class StockCarry:
         self.exdiv_passed: dict = {}                # names the cohort didn't buy for an ex-dividend date
         self.too_volatile: list = []                # names left out today for max_hvol
         self.divcap = DivCapture(self, tg, load_exdiv, lambda: sf_names(), lambda n: arb_holds(n))
+        self.stalegap = StaleGap(self, tg, load_exdiv, lambda: sf_names(), lambda n: arb_holds(n))
 
     def save(self):
         save_state(self.st)
@@ -392,7 +394,7 @@ class StockCarry:
 
     async def build_cohort(self, cfg: dict, snap: dict, now_s: float) -> tuple[dict, dict]:
         """Today's cohort {name: usd} and each candidate's 24h mean funding (annualised)."""
-        skip = sf_names() | set(cfg["exclude"]) | self.divcap.names()
+        skip = sf_names() | set(cfg["exclude"]) | self.divcap.names() | self.stalegap.names()
         names = [n for n, s in snap.items() if s["vol"] >= cfg["min_vol"] and n not in FX_COMM and n not in skip]
         sig, vol = {}, {}
         age_s = cfg["min_age_d"] * 86400
@@ -481,6 +483,8 @@ class StockCarry:
         out = {ap["position"]["coin"].split(":")[-1]: float(ap["position"]["szi"]) for ap in d["assetPositions"]}
         for n in self.divcap.names():                 # the dividend-capture short isn't stock carry's
             out[n] = out.get(n, 0.0) - self.divcap.hl_qty(n)
+        for n in self.stalegap.names():               # nor the stale-gap leg
+            out[n] = out.get(n, 0.0) - self.stalegap.hl_qty(n)
         return out
 
     @staticmethod
@@ -650,7 +654,7 @@ class StockCarry:
         cut = [n for n in exd if target.get(n, 0.0) > 0]
         for n in cut:
             target[n] = 0.0
-        for n in set(cfg["exclude"]) | self.divcap.names():   # excluded (or a dividend capture is on): close it
+        for n in set(cfg["exclude"]) | self.divcap.names() | self.stalegap.names():   # excluded (or a dividend capture is on): close it
             if target.get(n):
                 target[n] = 0.0
         target = drop_small(target, MIN_ORDER_USD)
@@ -978,6 +982,12 @@ class StockCarry:
                 except Exception as e:
                     log.exception("divcap request")
                     tg(f"div capture {req['id']}: ERROR {e} — check Aster and HL by hand")
+            elif a == "stalegap" and req.get("id"):
+                try:
+                    await self.stalegap.request(req.get("op", ""), req["id"])
+                except Exception as e:
+                    log.exception("stalegap request")
+                    tg(f"stale gap {req['id']}: ERROR {e}, check Aster and HL by hand")
             elif a == "reset" and req.get("name"):
                 n = req["name"]
                 p = self.st["pos"].setdefault(n, {"qty": 0.0, "avg": 0.0, "realised": 0.0, "fees": 0.0,
@@ -1002,6 +1012,12 @@ class StockCarry:
             except Exception as e:
                 log.exception("divcap tick")
                 tg(f"div capture error: {e}")
+        if cfg.get("stalegap", True):
+            try:
+                await self.stalegap.tick()
+            except Exception as e:
+                log.exception("stalegap tick")
+                tg(f"stale gap error: {e}")
         if not cfg["enabled"]:
             if any(p.get("qty") for p in self.st["pos"].values()):
                 tg("disabled — flattened:\n" + await self.flatten(cfg, "disabled"))
