@@ -200,3 +200,29 @@ def test_hard_stop_closes_even_if_still_wide(sandbox, monkeypatch):
     assert utc(hard) == "2026-12-14 15:30"
     asyncio.run(bot.stalegap.tick(hard + 1))
     assert bot.st["stalegap"]["open"] == {} and "hard stop" in bot.st["stalegap"]["done"][0]["why"]
+
+
+def test_early_revert_closes_only_after_holding_two_minutes(sandbox, monkeypatch):
+    tmp, _ = sandbox
+    bot, c, sent, offers = setup(tmp)
+    monkeypatch.setattr(sg, "tg_buttons", lambda text, b: None)
+    asyncio.run(bot.stalegap.scan(NIGHT))
+    monkeypatch.setattr(sg.time, "time", lambda: NIGHT + 60)
+    asyncio.run(bot.stalegap.request("y500", "QCOM-20261214-s"))
+    bot.divcap.aster_income = lambda *a: asyncio.sleep(0, {})
+    bot.divcap.hl_funding = lambda *a: asyncio.sleep(0, 0.0)
+    eid = "QCOM-20261214-s"
+    t0 = NIGHT + 600
+    c.aster_mid = 97.35                                                    # reverted overnight
+    asyncio.run(bot.stalegap.tick(t0))
+    asyncio.run(bot.stalegap.tick(t0 + 60))                               # only 1 min: holds
+    assert eid in bot.st["stalegap"]["open"]
+    c.aster_mid = 100.0                                                    # gap back: the clock resets
+    asyncio.run(bot.stalegap.tick(t0 + 100))
+    assert "rev_since" not in bot.st["stalegap"]["open"][eid]
+    c.aster_mid = 97.35
+    asyncio.run(bot.stalegap.tick(t0 + 120))
+    asyncio.run(bot.stalegap.tick(t0 + 200))                              # 80 s: holds
+    assert eid in bot.st["stalegap"]["open"]
+    asyncio.run(bot.stalegap.tick(t0 + 241))                              # 2 min under 0.3%: closes
+    assert bot.st["stalegap"]["open"] == {} and "closed early" in bot.st["stalegap"]["done"][0]["why"]

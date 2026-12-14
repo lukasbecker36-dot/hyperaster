@@ -15,6 +15,7 @@ FLOW (inside stock_carry.py's loop, like div_capture.py)
     one Telegram offer with a Yes button per size and a No.
   - Yes: the gap is re-checked (>= KEEP of MIN_GAP), both venues' free margin is checked, then Aster IOC first
     (the thin side), HL IOC for the same size; a leg that can't be matched is unwound.
+  - Before the open: if the gap left is under CLOSED_GAP for EARLY_HOLD_S (2 min) in a row, closed early.
   - Closed CLOSE_AFTER_OPEN after the US open (or on the Close button): both legs at market, then a report with
     price, funding and fees per venue.
   - Never across Aster's special dividend funding (20:00 ET before an ex-date): a name with a dividend event the
@@ -51,6 +52,7 @@ CLOSE_AFTER_OPEN = timedelta(minutes=15)   # the planned close; owner, 14 Dec: f
                                            # checking up to HARD_AFTER_OPEN, and never past LAST_ET (Aster's special
                                            # dividend funding is at 20:00 ET)
 CLOSED_GAP = 0.003
+EARLY_HOLD_S = 120           # owner, 14 Dec: before the open, a gap under CLOSED_GAP for this long closes the trade
 HARD_AFTER_OPEN = timedelta(minutes=60)
 LAST_ET = (19, 30)
 IOC_BPS = 30
@@ -174,6 +176,19 @@ class StaleGap:
                 await self.close(eid, t["closing"])
                 continue
             opened, hard = self.deadlines(t)
+            if now < opened:                                  # before the open: close early if it reverted and held
+                g = await self.left(t)
+                if g is not None and g < CLOSED_GAP:
+                    if not t.get("rev_since"):
+                        t["rev_since"] = now
+                        self.bot.save()
+                    elif now - t["rev_since"] >= EARLY_HOLD_S:
+                        await self.close(eid, f"gap closed early ({g:+.2%} left, under {CLOSED_GAP:.1%} for "
+                                              f"{(now - t['rev_since']) / 60:.0f} min)")
+                elif t.get("rev_since") and g is not None:    # back out (an unreadable book doesn't reset it)
+                    t.pop("rev_since")
+                    self.bot.save()
+                continue
             if now >= hard:
                 await self.close(eid, "hard stop after the US open")
             elif now >= opened:
