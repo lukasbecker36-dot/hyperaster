@@ -49,6 +49,11 @@ OFFER_UNTIL_OPEN = timedelta(minutes=15)  # no new offers or entries in the last
 CLOSE_AFTER_OPEN = timedelta(minutes=15)
 IOC_BPS = 30
 MARGIN_BUFFER = 1.3
+ASTER_REACH = 0.005          # the Aster IOC may sweep this far past the top (never below KEEP * MIN_GAP of gap):
+                             # 14 Dec, a limit AT the bid it had just read filled $5 of $250 when the bid moved
+RETRY_AFTER_S = 600          # a failed offer may be offered again after this
+RETRYABLE = ("Aster didn't fill", "HL didn't fill (Aster leg unwound)", "Aster filled too little", "gap gone",
+             "not enough margin")
 
 
 def market_shut(now: float) -> bool:
@@ -196,7 +201,9 @@ class StaleGap:
                 continue
             direction = "short_aster" if x["dev"] < 0 else "long_aster"
             eid = f"{name}-{day}-{'s' if direction == 'short_aster' else 'l'}"
-            if eid in self.st["offers"] or eid in self.st["open"]:
+            old = self.st["offers"].get(eid)
+            if eid in self.st["open"] or (old and not (old.get("status") in RETRYABLE
+                                                         and now - old.get("sent", 0) >= RETRY_AFTER_S)):
                 continue
             if self.bot.st["pos"].get(name, {}).get("qty") or self.arb_holds(name):
                 continue
@@ -306,6 +313,9 @@ class StaleGap:
         self.bot.save()
         a_side, h_side = ("sell", "buy") if short_aster else ("buy", "sell")
         a_ref = ab if short_aster else aa
+        floor = KEEP * MIN_GAP                                 # the worst Aster price that still leaves this gap
+        a_lim = (max(ab * (1 - ASTER_REACH), ha * (1 + floor)) if short_aster
+                 else min(aa * (1 + ASTER_REACH), hb / (1 + floor)))
         qty = float(c.format_hl_qty(name, float(c.format_aster_qty(name, size / a_ref))))
         if qty * a_ref < 10:
             o["status"] = "too small"
@@ -314,8 +324,17 @@ class StaleGap:
             return
         await c.set_aster_margin_type(name, "ISOLATED")
         await c.set_aster_leverage(name, LEV)
-        ra = await c.place_aster_ioc(name, a_side, qty, a_ref)
+        ra = await c.place_aster_ioc(name, a_side, qty, a_lim)
         aq = float(ra.filled_qty or 0) if ra.success else 0.0
+        if 0 < aq and aq * a_ref < 11:                         # below HL's $10 minimum: can't be hedged
+            abk = await c.get_orderbook("aster", name)
+            await c.place_aster_ioc(name, "buy" if short_aster else "sell", aq, abk.ask if short_aster else abk.bid,
+                                    reduce_only=True)
+            o["status"] = "Aster filled too little"
+            self.bot.save()
+            self.tg(f"stale gap {eid}: Aster filled only ${aq * a_ref:.0f} of ${size:.0f} (its book moved), too small "
+                    f"to hedge on HL, taken back off. Nothing open; it may be offered again in 10 min.")
+            return
         if aq <= 0:
             o["status"] = "Aster didn't fill"
             self.bot.save()

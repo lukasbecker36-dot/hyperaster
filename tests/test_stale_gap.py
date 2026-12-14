@@ -137,5 +137,30 @@ def test_closes_after_the_open_with_both_legs(sandbox, monkeypatch):
     asyncio.run(bot.stalegap.tick(after))
     assert bot.st["stalegap"]["open"] == {} and c.aster_pos == pytest.approx(0.0) and c.venue["QCOM"] == pytest.approx(0.0)
     done = bot.st["stalegap"]["done"][0]
-    assert done["aster_price"] == pytest.approx(5 * (99.99 - 97.4 * 1.0001), rel=1e-3) and done["net"] > 10
+    q = done["aster_qty"] if "aster_qty" in done else 5.0
+    entry = 99.99 * (1 - sg.ASTER_REACH)                                  # the fake fills at the limit
+    assert done["aster_price"] == pytest.approx(5 * (entry - 97.4 * 1.0001), rel=1e-3) and done["net"] > 8
     assert any("closed" in m for m in sent)
+
+
+def test_tiny_aster_fill_is_taken_back_and_reoffered_later(sandbox, monkeypatch):
+    tmp, _ = sandbox
+    bot, c, sent, offers = setup(tmp)
+    monkeypatch.setattr(sg, "tg_buttons", lambda text, b: offers.append(text))
+    asyncio.run(bot.stalegap.scan(NIGHT))
+    real = c.place_aster_ioc
+    limits = []
+
+    async def thin(n, side, qty, price, reduce_only=False):
+        limits.append(price)
+        return await real(n, side, 0.05 if not reduce_only else qty, price, reduce_only)   # $5 fills
+    c.place_aster_ioc = thin
+    monkeypatch.setattr(sg.time, "time", lambda: NIGHT + 60)
+    asyncio.run(bot.stalegap.request("y250", "QCOM-20261214-s"))
+    assert c.aster_pos == pytest.approx(0.0) and c.venue.get("QCOM", 0.0) == 0.0
+    assert any("filled only $5" in m for m in sent)
+    assert limits[0] == pytest.approx(99.99 * (1 - sg.ASTER_REACH))       # reaches into the book, gap kept
+    asyncio.run(bot.stalegap.scan(NIGHT + 300))
+    assert len(offers) == 1                                               # not yet
+    asyncio.run(bot.stalegap.scan(NIGHT + 700))
+    assert len(offers) == 2                                               # offered again
