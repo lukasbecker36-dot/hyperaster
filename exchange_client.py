@@ -1566,10 +1566,12 @@ class ExchangeClient:
 
     async def place_hl_ioc(
         self, symbol: str, side: str, qty: float, price: float,
-        buffer_bps: float | None = None,
+        buffer_bps: float | None = None, reduce_only: bool = False,
     ) -> OrderResult:
         """
         Place an IOC limit order on Hyperliquid XYZ DEX.
+        reduce_only: closing orders set it so they can never open or flip a position (14 Dec: a stale-gap close
+        sold an HL long that had already been closed and left a naked short).
         The limit is offset from `price` by buffer_bps (default HL_IOC_BUFFER_BPS)
         to maximise fill probability. The buffer is only a CAP — the order still
         fills at the resting book price — so a wider buffer never worsens the
@@ -1594,7 +1596,7 @@ class ExchangeClient:
             "b": is_buy,
             "p": self.format_hl_price(symbol, limit_px),
             "s": self.format_hl_qty(symbol, qty),
-            "r": False,
+            "r": bool(reduce_only),
             "t": {"limit": {"tif": "Ioc"}},
         }
         action = {"type": "order", "orders": [order], "grouping": "na"}
