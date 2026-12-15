@@ -506,6 +506,17 @@ class StaleGap:
                 f"(gap {t['aster_px'] / t['hl_px'] - 1:+.2%}). Closes {fmt(t['close_at'])}.")
         tg_buttons(f"{name}: close it early?", [[("Close now", f"sg:close:{eid}")]])
 
+    async def hl_held(self, name: str) -> float | None:
+        """HL's signed position in `name` (all of it, not netted), or None if HL didn't answer."""
+        addr = (getattr(self.bot.client, "api_keys", None) or {}).get("hl_account_address")
+        try:
+            d = await self.bot.info({"type": "clearinghouseState", "user": addr, "dex": "xyz"})
+            return sum(float(ap["position"]["szi"]) for ap in d["assetPositions"]
+                       if ap["position"]["coin"].split(":")[-1] == name)
+        except Exception as e:
+            log.warning(f"{name} hl position: {e}")
+            return None
+
     async def close(self, eid: str, why: str):
         t, c = self.st["open"][eid], self.bot.client
         name = t["name"]
@@ -513,13 +524,25 @@ class StaleGap:
         a_left, h_left = abs(t["aster_qty"]), abs(t["hl_qty"])
         a_side = "buy" if t["aster_qty"] < 0 else "sell"      # what closes each leg
         h_side = "buy" if t["hl_qty"] < 0 else "sell"
+        # owner, 15 Dec: never close more on HL than HL actually holds on our side (14 Dec the HL longs had been
+        # closed by hand at 14:47 and the 15:30 close sold again, leaving naked shorts); the orders are
+        # reduce-only too, so a stale reading still can't open a position
+        held = await self.hl_held(name)
+        gone = False
+        if held is not None:
+            mine = held if t["hl_qty"] > 0 else -held
+            if mine < h_left - 1e-9:
+                gone = True
+                h_left = max(0.0, mine)
+                t["hl_qty"] = (1 if t["hl_qty"] > 0 else -1) * h_left
         a_px = h_px = a_done = h_done = 0.0
         for _ in range(3):
             if h_left - h_done > 0:
                 b = await c.get_orderbook("hl", name)
                 want = float(c.format_hl_qty(name, h_left - h_done))
                 if want > 0:
-                    r = await c.place_hl_ioc(name, h_side, want, b.ask if h_side == "buy" else b.bid, buffer_bps=IOC_BPS)
+                    r = await c.place_hl_ioc(name, h_side, want, b.ask if h_side == "buy" else b.bid, buffer_bps=IOC_BPS,
+                                             reduce_only=True)
                     if r.success and r.filled_qty > 0:
                         h_px = (h_px * h_done + r.fill_price * r.filled_qty) / (h_done + r.filled_qty)
                         h_done += r.filled_qty
@@ -561,4 +584,6 @@ class StaleGap:
         self.tg(f"🏁 stale gap {name} closed ({why}): ${net:+.2f} on ${notional:.0f} a side\n"
                 f"Aster: price {a_price:+.2f}, funding {a_fund:+.2f}, fees {a_fees:+.2f}"
                 + (f", other {other:+.2f} {inc}" if inc else "")
-                + f"\nHL: price {h_price:+.2f}, funding {hl_fund:+.2f}, fees ~{h_fees:+.2f}")
+                + f"\nHL: price {h_price:+.2f}, funding {hl_fund:+.2f}, fees ~{h_fees:+.2f}"
+                + ("\n⚠️ HL held less than this trade's leg at the close (closed outside the bot?): only what was "
+                   "there was closed, and the rest of the HL leg's P&L isn't in this report" if gone else ""))

@@ -53,6 +53,9 @@ def setup(tmp, hl_mid=97.3, aster_mid=100.0, oracle=100.0, funding=-0.0016, free
         if body["type"] == "metaAndAssetCtxs":
             return [{"universe": [{"name": "xyz:QCOM"}]},
                     [{"markPx": str(c.mids["QCOM"]), "oraclePx": str(oracle), "funding": str(funding)}]]
+        if body["type"] == "clearinghouseState":
+            return {"assetPositions": [{"position": {"coin": f"xyz:{n}", "szi": str(q)}}
+                                       for n, q in c.venue.items() if q]}
         if body["type"] == "spotClearinghouseState":
             return {"balances": [{"coin": "USDC", "total": str(free[1] + 300), "hold": "300"}]}
         raise AssertionError(body)
@@ -280,3 +283,21 @@ def test_expected_dividend_comes_off_a_short_aster_gap(sandbox, monkeypatch):
         asyncio.run(bot.stalegap.scan(NIGHT))
         assert len(offers) == n
     assert "Expected dividend ~0.5%" in offers[0]
+
+
+def test_close_never_sells_more_than_hl_holds(sandbox, monkeypatch):
+    """14 Dec: the HL long was closed by hand before the hard stop; the bot's close sold again and left a naked
+    short. Now it closes only what HL holds, reduce-only, and says so."""
+    tmp, _ = sandbox
+    bot, c, sent, offers = setup(tmp)
+    monkeypatch.setattr(sg, "tg_buttons", lambda text, b: None)
+    asyncio.run(bot.stalegap.scan(NIGHT))
+    monkeypatch.setattr(sg.time, "time", lambda: NIGHT + 60)
+    asyncio.run(bot.stalegap.request("y500", "QCOM-20261214-s"))
+    bot.divcap.aster_income = lambda *a: asyncio.sleep(0, {})
+    bot.divcap.hl_funding = lambda *a: asyncio.sleep(0, 0.0)
+    assert c.venue["QCOM"] > 0
+    c.venue["QCOM"] = 0.0                                                     # closed by hand on HL
+    asyncio.run(bot.stalegap.request("close", "QCOM-20261214-s"))
+    assert c.venue["QCOM"] == 0.0 and c.aster_pos == 0.0                      # no naked short; Aster closed
+    assert bot.st["stalegap"]["open"] == {} and any("closed outside the bot" in m for m in sent)

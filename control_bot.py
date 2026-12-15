@@ -1913,53 +1913,73 @@ def _sc_status() -> str:
     return "\n".join(lines)
 
 
-SG_EXCL_CACHE = BASE_DIR / "data" / "stalegap_excl.json"
+SC_PNL_CACHE = BASE_DIR / "data" / "sc_pnl_cache.json"
+SC_SETTLE_MS = 10 * 60_000          # rows younger than this wait (the trade log is written just after the fills)
 
 
-def _stalegap_excl(addr: str) -> tuple[dict, set]:
-    """Owner, 14 Dec: the stale-gap module trades the same HL account and the same coins (EWT/EWY), so its HL fills
-    and funding landed in stock carry's P&L. Returns ({coin base: {closed, fee, usdc}} to take back out, coins it
-    holds now). Each trade's window is opened-1min .. closed+1min; finished trades are cached by id."""
+def _hl_rows(kind: str, user: str, t0: int, t1: int, **extra) -> list:
+    """Every row in [t0, t1], splitting the window until each call is under HL's per-call cap."""
+    rows = _hl_info({"type": kind, "user": user, "startTime": t0, "endTime": t1, **extra}) or []
+    if len(rows) >= _HL_PAGE[kind] and t1 - t0 > 60_000:
+        mid = (t0 + t1) // 2
+        return _hl_rows(kind, user, t0, mid, **extra) + _hl_rows(kind, user, mid + 1, t1, **extra)
+    return rows
+
+
+def _sc_attributed(user: str, since: int, log: list, now_ms: int | None = None) -> dict:
+    """Owner, 15 Dec: stock carry's own share of the HL account. Fills count only if they match a row of its
+    trade log (same coin and side, within 3 min); funding only while its own book (replayed from the log) held
+    the coin. Other strategies and hand trades in the same coins (stale gap EWT/EWY, 14 Dec) stay out.
+    Incremental: settled rows are added once and cached in data/sc_pnl_cache.json."""
+    import bisect
+    from datetime import datetime
+    now_ms = now_ms or int(time.time() * 1000)
+    upto = now_ms - SC_SETTLE_MS
     try:
-        sg = (json.loads(SC_STATE.read_text()).get("stalegap") or {})
+        c = json.loads(SC_PNL_CACHE.read_text())
     except Exception:
-        return {}, set()
-    try:
-        cache = json.loads(SG_EXCL_CACHE.read_text())
-    except Exception:
-        cache = {}
-    out, now_ms = {}, int(time.time() * 1000)
-    trades = [(k, t, False) for k, t in (sg.get("open") or {}).items()]
-    trades += [(f"{d.get('name')}|{d.get('opened')}", d, True) for d in sg.get("done") or []]
-    for key, t, done in trades:
-        name = t.get("name")
-        if not name or not t.get("opened"):
-            continue
-        if done and key in cache:
-            x = cache[key]
+        c = {}
+    if c.get("user") != user or c.get("since") != since:
+        c = {"user": user, "since": since, "upto": since, "closed": 0.0, "fee": 0.0, "funding": 0.0,
+             "other_fills": 0, "other_funding": 0.0}
+    if upto <= c["upto"]:
+        return c
+    rows = sorted((int(datetime.fromisoformat(r["ts"]).timestamp() * 1000), r["name"],
+                   "B" if r["side"] == "buy" else "A", float(r["qty"]) * (1 if r["side"] == "buy" else -1))
+                  for r in log)
+    by_coin, held_t, held_q = {}, {}, {}
+    for t, n, side, q in rows:
+        by_coin.setdefault(n, []).append((t, side))
+        held_t.setdefault(n, []).append(t)
+        held_q.setdefault(n, []).append(held_q[n][-1] + q if held_q.get(n) else q)
+
+    def matched(n, side, t):
+        return any(sd == side and abs(lt - t) <= 180_000 for lt, sd in by_coin.get(n, []))
+
+    def held(n, t):
+        i = bisect.bisect_right(held_t.get(n, []), t)
+        return abs(held_q[n][i - 1]) > 1e-9 if i else False
+
+    base = lambda coin: coin.split(":")[-1]
+    t0 = c["upto"] + 1
+    for f in _hl_rows("userFillsByTime", user, t0, upto):
+        if matched(base(f["coin"]), f["side"], int(f["time"])):
+            c["closed"] += float(f.get("closedPnl") or 0)
+            c["fee"] += float(f.get("fee") or 0)
         else:
-            t0 = int(float(t["opened"]) * 1000) - 60_000
-            t1 = int(float(t["closed"]) * 1000) + 60_000 if done and t.get("closed") else now_ms
-            x = {"closed": 0.0, "fee": 0.0, "usdc": 0.0}
-            for r in _hl_info({"type": "userFillsByTime", "user": addr, "startTime": t0, "endTime": t1}) or []:
-                if r.get("coin", "").split(":")[-1] == name:
-                    x["closed"] += float(r.get("closedPnl") or 0)
-                    x["fee"] += float(r.get("fee") or 0)
-            for r in _hl_info({"type": "userFunding", "user": addr, "startTime": t0, "endTime": t1,
-                               "dex": "xyz"}) or []:
-                d = r.get("delta", {})
-                if d.get("coin", "").split(":")[-1] == name:
-                    x["usdc"] += float(d.get("usdc") or 0)
-            if done:
-                cache[key] = x
-        o = out.setdefault(name, {"closed": 0.0, "fee": 0.0, "usdc": 0.0})
-        for k in o:
-            o[k] += x[k]
-    try:
-        SG_EXCL_CACHE.write_text(json.dumps(cache))
-    except OSError:
-        pass
-    return out, {t.get("name") for t in (sg.get("open") or {}).values()}
+            c["other_fills"] += 1
+    for x in _hl_rows("userFunding", user, t0, upto, dex="xyz"):
+        d = x.get("delta", {})
+        if held(base(d.get("coin", "")), int(x["time"])):
+            c["funding"] += float(d.get("usdc") or 0)
+        else:
+            c["other_funding"] += float(d.get("usdc") or 0)
+    c["upto"] = upto
+    SC_PNL_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SC_PNL_CACHE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(c))
+    tmp.replace(SC_PNL_CACHE)
+    return c
 
 
 def _sc_pnl() -> str:
@@ -1973,32 +1993,31 @@ def _sc_pnl() -> str:
     first = live["total"]["first"]
     if first:
         since = int(datetime.fromisoformat(first).timestamp() * 1000) - 60_000
-        names = set(live["names"])
         addr = os.getenv("HL_ACCOUNT_ADDRESS") or os.getenv("HL_WALLET_ADDRESS", "")
         try:
-            fills = _hl_totals("userFillsByTime", addr, since)
-            fund = _hl_totals("userFunding", addr, since, dex="xyz")
+            a = _sc_attributed(addr, since, [r for r in rows if r.get("mode") == "live"])
             state = _hl_info({"type": "clearinghouseState", "user": addr, "dex": "xyz"})
         except Exception as e:
             return f"couldn't read Hyperliquid: {e}"
-        base = lambda coin: coin.split(":")[-1]
-        try:
-            excl, sg_open = _stalegap_excl(addr)
-        except Exception as e:
-            return f"couldn't read the stale-gap trades to leave them out: {e}"
-        ex = lambda k: sum(v[k] for n, v in excl.items() if n in names)
-        closed = sum(s["closed"] for c, s in fills.items() if base(c) in names) - ex("closed")
-        fees = sum(s["fee"] for c, s in fills.items() if base(c) in names) - ex("fee")
-        fnd = sum(s["usdc"] for c, s in fund.items() if base(c) in names) - ex("usdc")
-        unreal = sum(float(ap["position"].get("unrealizedPnl") or 0) for ap in state.get("assetPositions", [])
-                     if base(ap.get("position", {}).get("coin", "")) in names - sg_open)
+        closed, fees, fnd = a["closed"], a["fee"], a["funding"]
+        own = {n: p["qty"] for n, p in st.get("pos", {}).items() if p.get("qty") and p.get("mode") == "live"}
+        unreal, odd = 0.0, []
+        for ap in state.get("assetPositions", []):
+            p = ap.get("position", {})
+            n, szi = p.get("coin", "").split(":")[-1], float(p.get("szi") or 0)
+            q = own.get(n, 0.0)
+            if szi and q and (szi > 0) == (q > 0):          # our share of HL's position (others may share it)
+                unreal += float(p.get("unrealizedPnl") or 0) * min(1.0, q / szi)
+            if abs(szi - q) > 1e-9 and n in live["names"]:
+                odd.append(n)
         ms = state.get("marginSummary", {})
         lines += [f"\nLIVE since {first[5:16].replace('T', ' ')} UTC",
                   f"Closed ${closed - fees + fnd:+.2f} (trades {closed:+.2f}, fees -{fees:.2f}, funding {fnd:+.2f})",
                   f"Open   ${unreal:+.2f} unrealised",
-                  f"LIFETIME ${closed - fees + fnd + unreal:+.2f}"]
-        if any(n in names for n in excl):
-            lines.append("(stale-gap trades in " + ", ".join(sorted(n for n in excl if n in names)) + " left out)")
+                  f"LIFETIME ${closed - fees + fnd + unreal:+.2f}",
+                  "(only fills in its own trade log, funding while its own book held the coin)"]
+        if odd:
+            lines.append("HL holds a different size than stock carry's book in: " + ", ".join(sorted(odd)))
         if ms:
             lines.append(f"HL xyz: account ${float(ms.get('accountValue', 0)):,.2f}, margin used "
                          f"${float(ms.get('totalMarginUsed', 0)):,.2f}")

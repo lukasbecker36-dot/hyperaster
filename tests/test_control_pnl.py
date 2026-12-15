@@ -69,29 +69,29 @@ def test_429_waits_and_retries(monkeypatch):
     assert cb._hl_info({"type": "x"}) == {"ok": 1} and n["calls"] == 3
 
 
-def test_stalegap_fills_and_funding_are_left_out(tmp_path, monkeypatch):
-    import json
-    st = tmp_path / "state.json"
-    st.write_text(json.dumps({"stalegap": {"open": {"EWY-x": {"name": "EWY", "opened": 2000.0}},
-                                           "done": [{"name": "EWT", "opened": 1000.0, "closed": 1500.0}]}}))
-    monkeypatch.setattr(cb, "SC_STATE", st)
-    monkeypatch.setattr(cb, "SG_EXCL_CACHE", tmp_path / "excl.json")
-    fills = [{"time": 1_100_000, "coin": "xyz:EWT", "closedPnl": "-6.6", "fee": "0.09"},
-             {"time": 1_100_000, "coin": "xyz:NOW", "closedPnl": "2.0", "fee": "0.01"},   # stock carry's
-             {"time": 2_100_000, "coin": "xyz:EWY", "closedPnl": "0", "fee": "0.04"}]
-    fund = [{"time": 1_200_000, "delta": {"coin": "xyz:EWT", "usdc": "5.29"}},
-            {"time": 9_000_000, "delta": {"coin": "xyz:EWT", "usdc": "1.0"}}]               # after the trade
-    calls = []
+def test_sc_pnl_counts_only_its_own_fills_and_funding(tmp_path, monkeypatch):
+    """15 Dec: fills in a coin stock carry once traded but placed by something else (stale gap, by hand), and
+    funding while its own book was flat in that coin, are not stock carry's."""
+    monkeypatch.setattr(cb, "SC_PNL_CACHE", tmp_path / "c.json")
+    H = 3_600_000
+    iso = lambda ms: __import__("datetime").datetime.fromtimestamp(ms / 1000, __import__("datetime").timezone.utc).isoformat()
+    log = [{"ts": iso(10 * H), "name": "EWT", "side": "sell", "qty": "1", "mode": "live"},     # its short
+           {"ts": iso(20 * H), "name": "EWT", "side": "buy", "qty": "1", "mode": "live"}]      # closed
+    fills = [{"time": 10 * H + 5000, "coin": "xyz:EWT", "side": "A", "closedPnl": "0", "fee": "0.01"},
+             {"time": 20 * H + 9000, "coin": "xyz:EWT", "side": "B", "closedPnl": "2.0", "fee": "0.01"},
+             {"time": 30 * H, "coin": "xyz:EWT", "side": "B", "closedPnl": "0", "fee": "0.05"},       # stale gap
+             {"time": 40 * H, "coin": "xyz:EWT", "side": "A", "closedPnl": "-6.6", "fee": "0.05"}]
+    fund = [{"time": 15 * H, "delta": {"coin": "xyz:EWT", "usdc": "0.3"}},                   # its book held
+            {"time": 35 * H, "delta": {"coin": "xyz:EWT", "usdc": "5.29"}}]                  # the stale-gap leg's
 
     def info(body, retries=3):
-        calls.append(body["type"])
         rows = fills if body["type"] == "userFillsByTime" else fund
-        return [r for r in rows if body["startTime"] <= r["time"] <= body.get("endTime", 1 << 62)]
+        return [r for r in rows if body["startTime"] <= r["time"] <= body["endTime"]]
     monkeypatch.setattr(cb, "_hl_info", info)
-    monkeypatch.setattr(cb.time, "time", lambda: 3000.0)
-    excl, held = cb._stalegap_excl("0xu")
-    assert excl["EWT"] == pytest.approx({"closed": -6.6, "fee": 0.09, "usdc": 5.29})
-    assert excl["EWY"]["fee"] == pytest.approx(0.04) and held == {"EWY"}
-    n = len(calls)
-    cb._stalegap_excl("0xu")                                  # the finished EWT trade comes from the cache
-    assert len(calls) == n + 2
+    a = cb._sc_attributed("0xu", 0, log, now_ms=50 * H)
+    assert a["closed"] == pytest.approx(2.0) and a["fee"] == pytest.approx(0.02)
+    assert a["funding"] == pytest.approx(0.3) and a["other_fills"] == 2
+    assert a["other_funding"] == pytest.approx(5.29)
+    fills.append({"time": 60 * H, "coin": "xyz:EWT", "side": "A", "closedPnl": "0", "fee": "0.05"})
+    b = cb._sc_attributed("0xu", 0, log, now_ms=70 * H)                       # incremental: only the new row
+    assert b["closed"] == pytest.approx(2.0) and b["other_fills"] == 3

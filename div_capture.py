@@ -282,7 +282,7 @@ class DivCapture:
                 b = await c.get_orderbook("hl", name)
                 want = float(c.format_hl_qty(name, h_left - h_done))
                 if want > 0:
-                    r = await c.place_hl_ioc(name, "buy", want, b.ask, buffer_bps=IOC_BPS)
+                    r = await c.place_hl_ioc(name, "buy", want, b.ask, buffer_bps=IOC_BPS, reduce_only=True)
                     if r.success and r.filled_qty > 0:
                         h_px = (h_px * h_done + r.fill_price * r.filled_qty) / (h_done + r.filled_qty)
                         h_done += r.filled_qty

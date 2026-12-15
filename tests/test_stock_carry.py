@@ -62,7 +62,13 @@ class FakeClient:
     def format_hl_qty(self, n, q): return f"{q:.4f}"
     async def get_hl_position(self, n): return {"szi": str(self.venue.get(n, 0.0)), "entryPx": str(self.mids[n])}
     async def set_hl_leverage(self, n, lev, cross=True): self.lev.append((n, lev, cross)); return True
-    async def place_hl_ioc(self, n, side, qty, ref, buffer_bps=None):
+    async def place_hl_ioc(self, n, side, qty, ref, buffer_bps=None, reduce_only=False):
+        if reduce_only:                                 # like HL: only up to the opposite position
+            have = self.venue.get(n, 0.0)
+            qty = min(qty, max(0.0, -have if side == "buy" else have))
+            if qty <= 0:
+                return SimpleNamespace(success=False, filled_qty=0.0, fill_price=0.0, ambiguous=False,
+                                       error="reduce only would increase position")
         self.venue[n] = self.venue.get(n, 0.0) + (qty if side == "buy" else -qty)
         self.orders.append((n, side, qty))
         return SimpleNamespace(success=True, filled_qty=qty, fill_price=ref, ambiguous=False, error="")
